@@ -1,0 +1,122 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Type checkers & Linters
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+
+# IDEs & Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Victron Venus OS / GX specific files
+# Local configuration files containing credentials, IP addresses, or device IDs
+config.ini
+settings.ini
+secrets.ini
+*.local.ini
+*.local.conf
+*.local.json
+*.local.yaml
+
+# Runtime logs, PID files, and daemontools/supervise artifacts
+*.log
+*.log.*
+*.pid
+supervise/
+log/main/
+current
+lock
+state
+status
+
+# Venus OS packaging / deployment build artifacts (opkg / ipk / tarballs)
+*.ipk
+*.opk
+*.tar.gz
+*.tgz
+control.tar.gz
+data.tar.gz
+debian-binary
+ipkg-build/
+pkg_build/
+
+# Serial / CAN / D-Bus captures & dumps
+*.pcap
+*.pcapng
+*.candump
+*.dbus
+
+# Backup files created during manual edits on GX device (nano/vi/winscp)
+*.bak
+*.backup
+*.orig
+*.save
