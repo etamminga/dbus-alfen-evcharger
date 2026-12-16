@@ -4,6 +4,7 @@ Venus OS driver: Alfen Eve (NG9xx) over Modbus TCP -> com.victronenergy.evcharge
 
 Modes (GUI /Mode): 0 = Manual, 1 = Auto (PV surplus), 2 = Scheduled.
 /StartStop is the master enable in every mode. Main fuse protection applies in every mode.
+In Auto mode a Victron CEM (GX Opportunity Loads, Dynamic ESS) can take over via S2 (/S2/0/Rm).
 """
 import configparser
 import logging
@@ -25,8 +26,9 @@ from settingsdevice import SettingsDevice  # noqa: E402
 from alfen_modbus import AlfenCharger, ModbusError  # noqa: E402
 from control import AutoController  # noqa: E402
 from fuse import fuse_limit, signed_current  # noqa: E402
+from s2_rm import S2ResourceManager, S2DbusExport  # noqa: E402
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 log = logging.getLogger('alfen')
 
 # Victron evcharger /Status values
@@ -105,16 +107,39 @@ class AlfenEvCharger(object):
         for p in ('/Ac/Power', '/Ac/L1/Power', '/Ac/L2/Power', '/Ac/L3/Power',
                   '/Ac/Energy/Forward', '/Ac/Energy/Total', '/Ac/PhaseCount', '/Current',
                   '/ChargingTime', '/Status', '/Alfen/Mode3State', '/Alfen/AppliedMaxCurrent',
-                  '/Alfen/Setpoint', '/Alfen/FuseLimit', '/Alfen/AutoReason'):
+                  '/Alfen/Setpoint', '/Alfen/FuseLimit', '/Alfen/AutoReason', '/Alfen/S2Mode'):
             svc.add_path(p, None)
         svc.add_path('/Mode', self.settings['mode'], writeable=True, onchangecallback=self._on_write)
         svc.add_path('/StartStop', self.settings['startstop'], writeable=True, onchangecallback=self._on_write)
         svc.add_path('/SetCurrent', self.settings['setcurrent'], writeable=True, onchangecallback=self._on_write)
         svc.add_path('/MaxCurrent', self.settings['maxcurrent'], writeable=True, onchangecallback=self._on_write)
+
+        # S2 lets GX Opportunity Loads / Dynamic ESS control the charger (needs control = true)
+        self.s2 = None
+        s2_on = self.control and cfg.getboolean('S2', 'enabled', fallback=True)
+        if s2_on:
+            svc.add_path('/S2/0/Active', 0)
         if hasattr(svc, 'register'):
             svc.register()
+        if s2_on:
+            self.s2 = S2ResourceManager(
+                send=lambda *a: self.s2_export.emit(*a),
+                on_change=lambda: GLib.idle_add(self._update_once),
+                auto_mode=lambda: self.settings['mode'] == 1,
+                details={'name': d.get('custom_name', 'Alfen Eve'), 'manufacturer': 'Alfen',
+                         'model': ident['name'], 'serial_number': ident['serial'],
+                         'firmware_version': ident['firmware']},
+                phases=c.getint('phases', 3),
+                min_on_s=cfg.getfloat('S2', 'min_on', fallback=120),
+                min_off_s=cfg.getfloat('S2', 'min_off', fallback=120))
+            self.s2_export = S2DbusExport(self.bus, self.s2)
+            log.info('S2 resource manager exported on /S2/0/Rm')
 
         self.errors = 0
+        self.write_error = None     # last setpoint write error, logged once until it changes
+        self.car_was_connected = False
+        log.info('Control %s', 'enabled: writing the charge current to the Alfen' if self.control
+                 else 'disabled (control = false): monitor only')
         self.session_start_wh = None
         self.charging_since = None
         self.charging_time = 0
@@ -237,10 +262,17 @@ class AlfenEvCharger(object):
         setcur = self.settings['setcurrent']
         maxcur = self.settings['maxcurrent']
         reason = ''
+        s2_ctrl = False
         if not enabled:
             target = 0.0
         elif mode == 0:
             target = setcur
+        elif mode == 1 and self.s2 is not None and self.s2.requested_current() is not None:
+            # a Victron CEM (Opportunity Loads / Dynamic ESS) drives the charger through S2
+            self.auto.reset()
+            s2_ctrl = True
+            target = float(self.s2.requested_current()) if car else 0.0
+            reason = 's2:%s' % self.s2.active_label()
         elif mode == 1:
             grid, batt, soc = self._system()
             if car:
@@ -266,8 +298,16 @@ class AlfenEvCharger(object):
         if self.control:
             try:
                 self.alfen.set_max_current(target)
+                if self.write_error is not None:
+                    log.info('Setpoint writes work again')
+                    self.write_error = None
             except (ModbusError, OSError) as e:
-                log.warning('Setpoint write failed: %s', e)
+                if str(e) != self.write_error:
+                    hint = (' (is the Alfen data source set to "Energy Management System" only? '
+                            'Set control = false for monitor only)' if 'exception 1' in str(e) else '')
+                    log.warning('Setpoint write failed: %s%s; not logging this again until it '
+                                'changes', e, hint)
+                    self.write_error = str(e)
 
         # status
         if not car:
@@ -278,6 +318,8 @@ class AlfenEvCharger(object):
             status = ST_WAIT_START
         elif mode == 1 and reason == 'low_soc':
             status = ST_LOW_SOC
+        elif s2_ctrl and target != self.pause_current:
+            status = ST_CONNECTED
         elif mode == 1:
             status = ST_WAIT_SUN
         elif mode == 2 and target == self.pause_current:
@@ -305,6 +347,14 @@ class AlfenEvCharger(object):
         s['/Alfen/Setpoint'] = target if self.control else None
         s['/Alfen/FuseLimit'] = flimit
         s['/Alfen/AutoReason'] = reason
+
+        if self.s2 is not None:
+            plugged_in_now = car and not self.car_was_connected
+            self.s2.update(phase_power, amps, self.min_current, min(maxcur, self.hw_max),
+                           car, plugged_in_now)
+            s['/S2/0/Active'] = 1 if self.s2.active else 0
+            s['/Alfen/S2Mode'] = self.s2.active_label() if self.s2.active else None
+        self.car_was_connected = car
         return True
 
 

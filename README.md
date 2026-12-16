@@ -23,12 +23,16 @@ of the Victron grid meter. This assumes the charger is downstream of the grid me
 
 1. Root access on the GX (Settings > General > access level Superuser, set a root password, enable SSH).
 2. Edit `config.ini` (host, max_current, fuse).
-3. Copy the folder to the GX and install:
+3. Publish to the GX (copies only the runtime files, installs and restarts the service):
 
 ```
-scp -r dbus-alfen-evcharger root@<gx-ip>:/data/
-ssh root@<gx-ip> /data/dbus-alfen-evcharger/install.sh
+./deploy.sh <gx-ip>             # keeps an existing config.ini on the GX
+./deploy.sh --config <gx-ip>    # also overwrites config.ini on the GX
 ```
+
+Use the same command to publish updates. Manual alternative: copy the folder with
+`scp -r dbus-alfen-evcharger root@<gx-ip>:/data/` (this also copies `.git` and `tests`, which the
+GX does not need) and run `/data/dbus-alfen-evcharger/install.sh` on the GX.
 
 Log: `tail -f /var/log/dbus-alfen-evcharger/current | tai64nlocal`
 After changing config.ini: `/data/dbus-alfen-evcharger/restart.sh`
@@ -48,8 +52,29 @@ Venus OS updates keep /data, and install.sh adds the service link to /data/rc.lo
 The fuse limit applies on top of every mode. Below `min_current` the driver sends `pause_current`
 (0 by default; if your Alfen rejects 0, set it to 5).
 
+## GX Opportunity Loads / Dynamic ESS (S2)
+
+From Venus OS 3.80 the GX can steer loads with the S2 protocol (EN 50491-12-2). The driver exports
+an S2 Resource Manager on `/S2/0/Rm` (interface `com.victronenergy.S2`), so the charger shows up in
+**Settings > Opportunity Loads** and can be used by Dynamic ESS (only one of the two at a time).
+
+- Offered as Operation Mode Based Control: `Standby` plus one fixed-power mode per ampere from
+  `min_current` to the GUI max current (power = A x 230 V x phases).
+- The number of phases follows what the car actually draws (stable for 20 s), and falls back to
+  `[CHARGER] phases` when unplugged. The GX gets a new system description when this changes.
+- The CEM only steers the charger in **Auto** mode; instructions in Manual/Scheduled are refused.
+  While a CEM is connected it replaces the built-in PV-surplus logic; when it disconnects (or misses
+  keep-alives) the built-in Auto logic takes over again. Start/Stop and the fuse limit still apply.
+- A newly plugged-in car starts in Standby, so the CEM decides whether to charge.
+- `[S2] min_on` / `min_off` set how long the charger stays on/off after a start/stop.
+- `[S2] enabled = false` turns it off; it is also off when `control = false`.
+
+`/S2/0/Active` is 1 while a CEM controls the charger, `/Alfen/S2Mode` shows the active mode, and
+`/Alfen/AutoReason` reads `s2:<mode>`. Unit tests: `python3 -m unittest discover tests`
+(install `s2-python`, Python >= 3.11, to also check every message against the S2 schema).
+
 Extra dbus paths for troubleshooting: `/Alfen/Mode3State`, `/Alfen/Setpoint`, `/Alfen/FuseLimit`,
-`/Alfen/AppliedMaxCurrent`, `/Alfen/AutoReason`. Read them with
+`/Alfen/AppliedMaxCurrent`, `/Alfen/AutoReason`, `/Alfen/S2Mode`. Read them with
 `dbus -y com.victronenergy.evcharger.alfen_<serial> /Alfen/Setpoint GetValue`.
 
 ## Tools
