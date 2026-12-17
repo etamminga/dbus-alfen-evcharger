@@ -32,9 +32,16 @@ for f in $FILES config.ini; do
     [ -f "$f" ] || { echo "Missing $f" >&2; exit 1; }
 done
 
-if [ "$COPY_CONFIG" = 0 ] && ! ssh "$HOST" "test -f $DEST/config.ini"; then
-    echo "No config.ini on the GX yet, copying it."
-    COPY_CONFIG=1
+if [ "$COPY_CONFIG" = 0 ]; then
+    # test exits 1 when the file is missing; ssh itself exits 255 when it cannot connect.
+    # Only a definite "missing" may copy config.ini, never a failed check.
+    rc=0
+    ssh "$HOST" "test -f $DEST/config.ini" || rc=$?
+    case "$rc" in
+        0) ;;
+        1) echo "No config.ini on the GX yet, copying it."; COPY_CONFIG=1 ;;
+        *) echo "Could not check for config.ini on $HOST (ssh exit $rc), aborting." >&2; exit 1 ;;
+    esac
 fi
 [ "$COPY_CONFIG" = 1 ] && FILES="$FILES config.ini"
 
