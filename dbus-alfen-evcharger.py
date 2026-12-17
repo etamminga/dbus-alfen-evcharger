@@ -25,7 +25,7 @@ from settingsdevice import SettingsDevice  # noqa: E402
 
 from alfen_modbus import AlfenCharger, ModbusError  # noqa: E402
 from control import AutoController  # noqa: E402
-from fuse import fuse_limit, signed_current  # noqa: E402
+from fuse import FuseHold, GridWatch, fuse_limit, signed_current  # noqa: E402
 from s2_rm import S2ResourceManager, S2DbusExport  # noqa: E402
 
 VERSION = '0.2.0'
@@ -63,6 +63,11 @@ class AlfenEvCharger(object):
         self.main_fuse = f.getfloat('main_fuse', 25)
         self.fuse_margin = f.getfloat('margin', 2)
         self.fuse_fallback = f.getfloat('fallback_current', 6)
+        self.grid_watch = GridWatch(f.getfloat('stale_timeout', 30))
+        self.fuse_hold = FuseHold(f.getfloat('resume_delay', 60))
+        self.fuse_check_ms = int(f.getfloat('check_interval', 1) * 1000)
+        self.last_amps = [0.0, 0.0, 0.0]    # charger currents from the last poll
+        self.last_written = None            # last setpoint the Alfen accepted
         s = cfg['SCHEDULE']
         self.sched_start, self.sched_end = s.get('start', '01:00'), s.get('end', '06:00')
         au = cfg['AUTO']
@@ -148,6 +153,8 @@ class AlfenEvCharger(object):
         self.charging_time = 0
         self.last_tick = time.time()
         GLib.timeout_add(self.poll_ms, self._update)
+        if self.fuse_on and self.control and self.fuse_check_ms > 0:
+            GLib.timeout_add(self.fuse_check_ms, self._fuse_watch)
 
     # ---- GUI writes / settings -------------------------------------------------
 
@@ -200,15 +207,38 @@ class AlfenEvCharger(object):
         grids = sorted(str(n) for n in names if str(n).startswith('com.victronenergy.grid.'))
         return grids[0] if grids else None
 
-    def _grid_currents(self):
+    def _grid_currents(self, now):
+        """Signed per-phase grid currents, or None when the meter is offline or frozen."""
         svc = self._grid_service()
-        if not svc:
-            return None
-        out = []
-        for ph in ('L1', 'L2', 'L3'):
-            out.append(signed_current(self._get(svc, '/Ac/%s/Current' % ph),
-                                      self._get(svc, '/Ac/%s/Power' % ph)))
+        currents, powers = None, ()
+        if svc:
+            powers = tuple(self._get(svc, '/Ac/%s/Power' % ph) for ph in ('L1', 'L2', 'L3'))
+            currents = [signed_current(self._get(svc, '/Ac/%s/Current' % ph), powers[i])
+                        for i, ph in enumerate(('L1', 'L2', 'L3'))]
+        was_stale = self.grid_watch.stale
+        out = self.grid_watch.update(now, currents, powers)
+        if self.grid_watch.stale != was_stale:
+            if self.grid_watch.stale:
+                log.warning('Grid meter values unchanged for %ds, using fallback current %g A',
+                            self.grid_watch.stale_s, self.fuse_fallback)
+            else:
+                log.info('Grid meter values update again')
         return out
+
+    def _fuse_watch(self):
+        """Fast fuse check between polls: when the grid current leaves less room than the
+        setpoint the Alfen has, run a full update now instead of waiting for the next poll."""
+        if self.last_written is None or self.last_written < self.min_current:
+            return True
+        now = time.time()
+        if now - self.last_tick < 1.0:
+            return True
+        flimit = fuse_limit(self._grid_currents(now), self.last_amps, self.main_fuse,
+                            self.fuse_margin, self.fuse_fallback)
+        if flimit < self.last_written - 0.5:
+            log.debug('Fuse limit %.1f A below setpoint %.1f A, updating now', flimit, self.last_written)
+            self._update()
+        return True
 
     def _system(self):
         grid = [self._get('com.victronenergy.system', '/Ac/Grid/%s/Power' % ph) for ph in ('L1', 'L2', 'L3')]
@@ -242,6 +272,7 @@ class AlfenEvCharger(object):
 
         volts = [v or self.voltage for v in m['voltage']]
         amps = [c or 0.0 for c in m['current']]
+        self.last_amps = amps
         phase_power = [p if p is not None else volts[i] * amps[i] for i, p in enumerate(m['power'])]
         total_power = m['power_sum'] if m['power_sum'] is not None else sum(phase_power)
         mode3 = st['mode3'] or 'A'
@@ -296,10 +327,12 @@ class AlfenEvCharger(object):
 
         flimit = None
         if self.fuse_on:
-            flimit = fuse_limit(self._grid_currents(), amps, self.main_fuse,
+            flimit = fuse_limit(self._grid_currents(now), amps, self.main_fuse,
                                 self.fuse_margin, self.fuse_fallback)
+            flimit = self.fuse_hold.apply(now, flimit, self.min_current)
             if target > flimit:
-                reason = 'fuse_limit'
+                reason = ('grid_meter_stale' if self.grid_watch.stale else
+                          'fuse_hold' if self.fuse_hold.holding else 'fuse_limit')
                 target = flimit
         target = min(target, maxcur, self.hw_max)
         if target < self.min_current:
@@ -308,10 +341,12 @@ class AlfenEvCharger(object):
         if self.control:
             try:
                 self.alfen.set_max_current(target)
+                self.last_written = target
                 if self.write_error is not None:
                     log.info('Setpoint writes work again')
                     self.write_error = None
             except (ModbusError, OSError) as e:
+                self.last_written = None    # no fast fuse updates while writes fail
                 if str(e) != self.write_error:
                     hint = (' (is the Alfen data source set to "Energy Management System" only? '
                             'Set control = false for monitor only)' if 'exception 1' in str(e) else '')
