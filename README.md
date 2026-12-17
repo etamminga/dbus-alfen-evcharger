@@ -59,13 +59,18 @@ an S2 Resource Manager on `/S2/0/Rm` (interface `com.victronenergy.S2`), so the 
 **Settings > Opportunity Loads** and can be used by Dynamic ESS (only one of the two at a time).
 
 - Offered as Operation Mode Based Control: `Standby` plus one fixed-power mode per ampere from
-  `min_current` to the GUI max current (power = A x 230 V x phases).
+  `min_current` to the GUI max current (power = A x 230 V x phases). When the GUI max current is
+  below `min_current`, or Start/Stop is off, only `Standby` is offered.
 - The number of phases follows what the car actually draws (stable for 20 s), and falls back to
   `[CHARGER] phases` when unplugged. The GX gets a new system description when this changes.
 - The CEM only steers the charger in **Auto** mode; instructions in Manual/Scheduled are refused.
   While a CEM is connected it replaces the built-in PV-surplus logic; when it disconnects (or misses
   keep-alives) the built-in Auto logic takes over again. Start/Stop and the fuse limit still apply.
-- A newly plugged-in car starts in Standby, so the CEM decides whether to charge.
+  Missed keep-alives are detected even while the charger itself cannot be reached.
+- A newly plugged-in car starts in Standby before any setpoint is written, so the CEM decides
+  whether to charge. Instructions scheduled before the plug-in are dropped.
+- Instructions with a future `execution_time` are applied at that time (Victron's CEMs send
+  immediate ones).
 - `[S2] min_on` / `min_off` set how long the charger stays on/off after a start/stop.
 - `[S2] enabled = false` turns it off; it is also off when `control = false`.
 

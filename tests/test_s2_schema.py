@@ -26,8 +26,16 @@ class S2SchemaTest(unittest.TestCase):
         h.instruct('Standby')
         for _ in range(6):
             h.poll(amps=(10, 0, 0))      # single-phase car -> new system description
-        h.poll(car=False)
-        h.poll(car=True, plugged=True)
+        for kw in ({'car': False}, {'car': True, 'plugged': True},
+                   {'max_current': 0},   # Standby-only system description
+                   {}):
+            h.rm.keepalive(CEM)
+            h.poll(**kw)
+        self.assertTrue(h.rm.active)
+        h.rm.keepalive(CEM)
+        h.instruct('8A', delay=10, abnormal=True)   # scheduled instruction
+        h.clock.t += 10
+        h.rm.tick()
         h.rm.disconnect(CEM)
 
         seen = set()

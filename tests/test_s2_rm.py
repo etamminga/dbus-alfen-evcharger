@@ -6,7 +6,7 @@ import unittest
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from s2_rm import S2ResourceManager  # noqa: E402
+from s2_rm import S2ResourceManager, _ts  # noqa: E402
 
 CEM = 'opportunity_loads'
 
@@ -25,10 +25,12 @@ class Harness(object):
         self.changes = 0
         self.auto = auto
         self.clock = Clock()
+        self.scheduled = []
         self.rm = S2ResourceManager(self._send, self._change, lambda: self.auto,
                                     {'name': 'Alfen', 'manufacturer': 'Alfen', 'model': 'Eve',
                                      'serial_number': 'ACE0001', 'firmware_version': '7.4.6'},
-                                    phases=3, min_on_s=120, min_off_s=120, now=self.clock)
+                                    phases=3, min_on_s=120, min_off_s=120, now=self.clock,
+                                    schedule=self.scheduled.append)
 
     def _send(self, kind, cem, payload):
         self.sent.append((kind, cem, json.loads(payload) if kind == 'Message' else payload))
@@ -45,9 +47,12 @@ class Harness(object):
         self.rm.message(CEM, json.dumps(msg))
         return msg['message_id']
 
-    def poll(self, amps=(0, 0, 0), car=True, plugged=False, dt=5):
+    def poll(self, amps=(0, 0, 0), car=True, plugged=False, dt=5, max_current=16):
+        """One driver poll, in the driver's call order."""
         self.clock.t += dt
-        self.rm.update([a * 230 for a in amps], list(amps), 6, 16, car, plugged)
+        self.rm.tick()
+        self.rm.car_state(car, plugged)
+        self.rm.update([a * 230 for a in amps], list(amps), 6, max_current, car)
 
     def establish(self):
         assert self.rm.connect(CEM, 15)
@@ -61,10 +66,11 @@ class Harness(object):
                 return m['id']
         raise KeyError(label)
 
-    def instruct(self, label, abnormal=False):
-        mid = self.cem({'message_type': 'OMBC.Instruction', 'id': 'i', 'execution_time': 'now',
-                        'operation_mode_id': self.mode_id(label), 'operation_mode_factor': 1.0,
-                        'abnormal_condition': abnormal})
+    def instruct(self, label, abnormal=False, delay=0, mode_id=None):
+        mid = self.cem({'message_type': 'OMBC.Instruction', 'id': str(uuid.uuid4()),
+                        'execution_time': _ts(self.clock.t + delay),
+                        'operation_mode_id': mode_id or self.mode_id(label),
+                        'operation_mode_factor': 1.0, 'abnormal_condition': abnormal})
         return [m for m in self.msgs('ReceptionStatus') if m['subject_message_id'] == mid][-1]
 
 
@@ -161,6 +167,103 @@ class S2Test(unittest.TestCase):
         h.poll(amps=(11.2, 11.1, 11.0))
         h.establish()
         self.assertEqual(h.rm.requested_current(), 11)
+
+
+    # ---- review fixes ------------------------------------------------------------------
+
+    def test_plug_in_standby_before_setpoint(self):
+        # car_state() alone (called before the driver picks its setpoint) must already drop the
+        # previous session's current, without waiting for update()
+        h = Harness()
+        h.establish()
+        h.instruct('10A')
+        h.poll(car=False)
+        h.clock.t += 5
+        h.rm.car_state(True, True)
+        self.assertEqual(h.rm.requested_current(), 0)
+
+    def test_watchdog_runs_without_measurements(self):
+        # charger unreachable: the driver only calls tick(); a silent CEM must still be dropped
+        h = Harness()
+        h.establish()
+        h.instruct('10A')
+        h.clock.t += 60
+        h.rm.tick()
+        self.assertFalse(h.rm.connected)
+        self.assertIsNone(h.rm.requested_current())
+        self.assertTrue(h.rm.connect('dynamic_ess', 15))
+
+    def test_standby_only_when_max_below_min(self):
+        h = Harness()
+        h.establish()
+        ten = h.mode_id('10A')
+        h.instruct('10A')
+        h.poll(max_current=0)
+        desc = h.msgs('OMBC.SystemDescription')[-1]
+        self.assertEqual([m['diagnostic_label'] for m in desc['operation_modes']], ['Standby'])
+        self.assertEqual(desc['transitions'], [])
+        self.assertEqual(h.rm.requested_current(), 0)
+        status = h.instruct(None, mode_id=ten)
+        self.assertEqual(status['status'], 'INVALID_CONTENT')
+        self.assertEqual(h.instruct('Standby')['status'], 'OK')
+        h.poll(max_current=16)          # limit raised again: charge modes come back
+        self.assertIn('10A', [m['diagnostic_label'] for m in
+                              h.msgs('OMBC.SystemDescription')[-1]['operation_modes']])
+
+    def test_bootstrap_with_max_below_min(self):
+        h = Harness()
+        h.poll(amps=(10, 10, 10), max_current=0)
+        h.establish()
+        self.assertEqual(h.rm.requested_current(), 0)
+
+    def test_scheduled_instruction_waits_for_execution_time(self):
+        h = Harness()
+        h.establish()
+        self.assertEqual(h.instruct('10A', delay=30)['status'], 'OK')
+        self.assertEqual(h.rm.requested_current(), 0)
+        self.assertEqual(len(h.scheduled), 1)
+        self.assertAlmostEqual(h.scheduled[0], 30, delta=0.01)
+        h.clock.t += 20
+        h.rm.tick()
+        self.assertEqual(h.rm.requested_current(), 0)
+        h.clock.t += 10
+        changes = h.changes
+        h.rm.tick()
+        self.assertEqual(h.rm.requested_current(), 10)
+        self.assertGreater(h.changes, changes)
+        self.assertEqual(h.msgs('OMBC.Status')[-1]['active_operation_mode_id'], h.mode_id('10A'))
+
+    def test_scheduled_instruction_checked_against_timers(self):
+        h = Harness()
+        h.establish()
+        h.instruct('10A')                      # min-on runs for 120 s
+        self.assertEqual(h.instruct('Standby', delay=60)['status'], 'TEMPORARY_ERROR')
+        self.assertEqual(h.instruct('Standby', delay=130)['status'], 'OK')
+        for _ in range(13):                    # keep the session alive while time passes
+            h.clock.t += 10
+            h.rm.keepalive(CEM)
+            h.rm.tick()
+        self.assertEqual(h.rm.requested_current(), 0)
+
+    def test_scheduled_instruction_dropped_on_plug_in_and_disconnect(self):
+        h = Harness()
+        h.establish()
+        h.instruct('10A', delay=30)
+        h.poll(car=True, plugged=True)
+        h.clock.t += 30
+        h.rm.tick()
+        self.assertEqual(h.rm.requested_current(), 0)
+        h.instruct('10A', delay=30)
+        h.rm.disconnect(CEM)
+        self.assertEqual(h.rm.pending, [])
+
+    def test_unparsable_execution_time_is_immediate(self):
+        h = Harness()
+        h.establish()
+        h.cem({'message_type': 'OMBC.Instruction', 'id': 'i', 'execution_time': 'now',
+               'operation_mode_id': h.mode_id('10A'), 'operation_mode_factor': 1.0,
+               'abnormal_condition': False})
+        self.assertEqual(h.rm.requested_current(), 10)
 
 
 if __name__ == '__main__':

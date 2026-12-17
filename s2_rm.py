@@ -34,6 +34,7 @@ MAX_STEPS = 31                        # (steps + 1) * steps transitions must sta
 WATCHDOG_FACTOR = 2.5                 # x keep-alive interval of silence drops the session
 PHASE_ACTIVE_A = 1.0
 PHASE_STABLE_S = 20
+EXECUTION_TOLERANCE_S = 1.0           # execution_time this close to now counts as immediate
 
 
 def _uuid(seed):
@@ -48,17 +49,34 @@ def _ts(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat()
 
 
+def _parse_ts(value):
+    """S2 date-time string -> epoch seconds, or None when missing or unparsable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        log.warning('S2 unparsable execution_time %r, executing immediately', value)
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 class ChargeModel(object):
     """Standby + ascending fixed charge steps. modes[0] is Standby (amps 0)."""
 
     def __init__(self, resource_id, phases, min_current, max_current):
         self.phases = phases if phases in (1, 2, 3) else 3
         lo = int(math.ceil(min_current - 1e-9)) or 6
-        hi = max(lo, int(math.floor(max_current + 1e-9)))
-        step = 1
-        while (hi - lo + step - 1) // step + 1 > MAX_STEPS:
-            step += 1
-        amps = list(range(lo, hi, step)) + [hi]
+        hi = int(math.floor(max_current + 1e-9))
+        if hi < lo:
+            amps = []                 # no charge current fits: offer Standby only
+        else:
+            step = 1
+            while (hi - lo + step - 1) // step + 1 > MAX_STEPS:
+                step += 1
+            amps = list(range(lo, hi, step)) + [hi]
         self.modes = [(_uuid(resource_id + ':standby'), 'Standby', 0)]
         self.modes += [(_uuid('%s:charge-%dA' % (resource_id, a)), '%dA' % a, a) for a in amps]
         self.min_on_id = _uuid(resource_id + ':timer-min-on')
@@ -76,6 +94,9 @@ class ChargeModel(object):
         return None
 
     def nearest(self, amps):
+        """Charge mode closest to amps, or Standby when no charge mode is offered."""
+        if len(self.modes) == 1:
+            return self.standby
         return min(self.modes[1:], key=lambda m: (abs(m[2] - amps), m[2]))
 
     def timers_for(self, frm, to):
@@ -128,12 +149,18 @@ class S2ResourceManager(object):
     send(kind, cem_id, payload): kind is 'Message' (payload = JSON string) or 'Disconnect'
     (payload = reason). on_change(): called when the requested charge current changed.
     auto_mode(): True when the charger is in Auto mode; S2 only controls in Auto.
+    schedule(delay_s): optional; asks the driver to call tick() after delay_s seconds, so an
+    instruction with a future execution_time is applied on time instead of at the next poll.
+
+    Driver call order per poll: tick() always (also when the charger cannot be read), then
+    car_state() before the setpoint is chosen, then update() with fresh measurements.
     """
 
     def __init__(self, send, on_change, auto_mode, details, phases=3, min_on_s=120,
-                 min_off_s=120, now=time.time):
+                 min_off_s=120, now=time.time, schedule=None):
         self.send = send
         self.on_change = on_change
+        self.schedule = schedule
         self.auto_mode = auto_mode
         self.details = details          # name, manufacturer, model, serial_number, firmware_version
         self.resource_id = _uuid(details.get('serial_number', 'alfen'))
@@ -162,6 +189,7 @@ class S2ResourceManager(object):
         self.active_id = None
         self.previous_id = None
         self.transition_at = None
+        self.pending = []               # [(execution_ts, target_mode_id, abnormal)], sorted
 
     @property
     def connected(self):
@@ -270,6 +298,7 @@ class S2ResourceManager(object):
         self.control_type = ct
         self.description_sent = False
         self.active_id = self.previous_id = self.transition_at = None
+        self.pending = []
         if ct == CONTROL_OMBC:
             return [self._bootstrap_ombc]
         return [self.on_change] if was_active else []
@@ -289,17 +318,38 @@ class S2ResourceManager(object):
             raise S2Reject('INVALID_CONTENT', 'invalid operation_mode_factor')
         if not self.auto_mode():
             raise S2Reject('TEMPORARY_ERROR', 'EV charger is not in Auto mode')
+        abnormal = bool(msg.get('abnormal_condition'))
+        now = self.now()
+        at = _parse_ts(msg.get('execution_time'))
+        if at is not None and at > now + EXECUTION_TOLERANCE_S:
+            # Scheduled for later: check the timers against the execution time now, apply in tick().
+            self._check_transition(target, at, abnormal)
+            log.info('S2 instruction -> %s scheduled for %s', target[1], _ts(at))
+            self.pending.append((at, target[0], abnormal))
+            self.pending.sort(key=lambda p: p[0])
+            if self.schedule:
+                return [lambda: self.schedule(at - self.now())]
+            return []
+        return self._apply(target, now, abnormal)
+
+    def _check_transition(self, target, at, abnormal):
+        """Raise S2Reject when a blocking timer forbids moving to target at time at."""
+        current = self.model.find(self.active_id) or self.model.standby
+        if abnormal or target[0] == current[0]:
+            return
+        for tid in self.model.timers_for(current, target)[1]:
+            if at < self.timer_finish.get(tid, 0):
+                raise S2Reject('TEMPORARY_ERROR', '%s -> %s blocked by timer until %s' % (
+                    current[1], target[1], _ts(self.timer_finish[tid])))
+
+    def _apply(self, target, now, abnormal):
+        """Switch to target now; returns the follow-up calls (status, timers, on_change)."""
         current = self.model.find(self.active_id) or self.model.standby
         log.info('S2 instruction %s -> %s', current[1], target[1])
         if target[0] == current[0]:
             return [self._send_status]
-        now = self.now()
-        start, blocking = self.model.timers_for(current, target)
-        if not msg.get('abnormal_condition'):
-            for tid in blocking:
-                if now < self.timer_finish.get(tid, 0):
-                    raise S2Reject('TEMPORARY_ERROR', '%s -> %s blocked by timer until %s' % (
-                        current[1], target[1], _ts(self.timer_finish[tid])))
+        self._check_transition(target, now, abnormal)
+        start = self.model.timers_for(current, target)[0]
         self.previous_id, self.active_id, self.transition_at = current[0], target[0], now
         for tid in start:
             self.timer_finish[tid] = now + (self.min_on_s if tid == self.model.min_on_id else self.min_off_s)
@@ -377,26 +427,52 @@ class S2ResourceManager(object):
 
     # ---- periodic (called every driver poll) -----------------------------------------
 
-    def update(self, phase_power, phase_amps, min_current, max_current, car_connected,
-               plugged_in_now):
-        """Watchdog, EV phase detection, model refresh and power measurement."""
+    def tick(self):
+        """Keep-alive watchdog and due scheduled instructions. Call every poll, also when the
+        charger cannot be read, so a vanished CEM always releases the charger."""
+        if not self.connected:
+            return
+        now = self.now()
+        if self.keepalive_s > 0 and now - self.last_seen > self.keepalive_s * WATCHDOG_FACTOR:
+            log.warning('S2 cem=%s silent for %ds, dropping session', self.cem_id, now - self.last_seen)
+            self._end_session('KeepAlive missed')
+            return
+        while self.pending and self.pending[0][0] <= now + EXECUTION_TOLERANCE_S:
+            _, mode_id, abnormal = self.pending.pop(0)
+            target = self.model.find(mode_id) if (self.active and self.model) else None
+            if target is None or not self.auto_mode():
+                log.info('S2 scheduled instruction dropped (no longer applicable)')
+                continue
+            try:
+                followups = self._apply(target, now, abnormal)
+            except S2Reject as e:
+                log.warning('S2 scheduled instruction dropped: %s', e.label)
+                continue
+            for f in followups:
+                f()
+
+    def car_state(self, car_connected, plugged_in_now):
+        """Call before the driver chooses its setpoint, so a newly plugged-in car is in Standby
+        before any charge current is written."""
+        if plugged_in_now and self.active:
+            if self.pending:
+                log.info('S2 new car plugged in, %d scheduled instruction(s) dropped', len(self.pending))
+                self.pending = []
+            self._standby_on_plug_in(self.now())
+
+    def update(self, phase_power, phase_amps, min_current, max_current, car_connected):
+        """EV phase detection, model refresh and power measurement, after a successful read.
+        Pass max_current 0 when the charger may not charge at all (e.g. StartStop off): the CEM
+        is then only offered Standby."""
         now = self.now()
         charging_amps = max(phase_amps) if phase_amps else 0
         self._charging_amps = charging_amps if charging_amps >= PHASE_ACTIVE_A else 0
         self._detect_phases(now, phase_amps, car_connected)
         self._model_inputs = (self.ev_phases, min_current, max_current)
 
-        if not self.connected:
-            return
-        if self.keepalive_s > 0 and now - self.last_seen > self.keepalive_s * WATCHDOG_FACTOR:
-            log.warning('S2 cem=%s silent for %ds, dropping session', self.cem_id, now - self.last_seen)
-            self._end_session('KeepAlive missed')
-            return
-        if not self.established:
+        if not self.connected or not self.established:
             return
         if self.active:
-            if plugged_in_now:
-                self._standby_on_plug_in(now)
             new = self._build_model()
             if new.signature != self.model.signature:
                 self._refresh_model(new)

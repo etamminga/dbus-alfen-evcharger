@@ -125,6 +125,9 @@ class AlfenEvCharger(object):
             self.s2 = S2ResourceManager(
                 send=lambda *a: self.s2_export.emit(*a),
                 on_change=lambda: GLib.idle_add(self._update_once),
+                # a scheduled OMBC instruction falls due: run an extra update (tick) on time
+                schedule=lambda delay: GLib.timeout_add(max(0, int(delay * 1000)) + 50,
+                                                        self._update_once),
                 auto_mode=lambda: self.settings['mode'] == 1,
                 details={'name': d.get('custom_name', 'Alfen Eve'), 'manufacturer': 'Alfen',
                          'model': ident['name'], 'serial_number': ident['serial'],
@@ -222,6 +225,8 @@ class AlfenEvCharger(object):
     def _update(self):
         now = time.time()
         dt, self.last_tick = now - self.last_tick, now
+        if self.s2 is not None:
+            self.s2.tick()      # watchdog + scheduled instructions, also when reads fail
         try:
             m = self.alfen.read_measurements()
             st = self.alfen.read_status()
@@ -255,6 +260,11 @@ class AlfenEvCharger(object):
             self.session_start_wh = None
         session_kwh = ((total_wh - self.session_start_wh) / 1000.0
                        if car and total_wh is not None and self.session_start_wh is not None else 0.0)
+
+        if self.s2 is not None:
+            # before the setpoint is chosen: a new car starts in S2 Standby, so it never gets
+            # the previous session's charge current
+            self.s2.car_state(car, car and not self.car_was_connected)
 
         # decide setpoint
         mode = self.settings['mode']
@@ -349,9 +359,9 @@ class AlfenEvCharger(object):
         s['/Alfen/AutoReason'] = reason
 
         if self.s2 is not None:
-            plugged_in_now = car and not self.car_was_connected
-            self.s2.update(phase_power, amps, self.min_current, min(maxcur, self.hw_max),
-                           car, plugged_in_now)
+            # offer the CEM only Standby when the charger may not charge (StartStop off)
+            s2_max = min(maxcur, self.hw_max) if enabled else 0.0
+            self.s2.update(phase_power, amps, self.min_current, s2_max, car)
             s['/S2/0/Active'] = 1 if self.s2.active else 0
             s['/Alfen/S2Mode'] = self.s2.active_label() if self.s2.active else None
         self.car_was_connected = car
