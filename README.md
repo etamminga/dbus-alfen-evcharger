@@ -19,6 +19,18 @@ In EMS mode the Alfen no longer does P1 load balancing, so the driver's `[FUSE]`
 it lowers the charge current so no phase exceeds `main_fuse - margin`, using the per-phase currents
 of the Victron grid meter. This assumes the charger is downstream of the grid meter's clamps.
 
+- The grid meter is checked every `check_interval` (1 s). When the fuse leaves less room than the
+  current setpoint, the Alfen is updated right away instead of at the next poll. Worst case from a
+  load step to a lower setpoint is then about 1-2 s, plus up to 5 s for the car to follow
+  (IEC 61851).
+- When the meter is offline, or its readings have not changed at all for `stale_timeout` seconds,
+  the charger is limited to `fallback_current`.
+- After the fuse limit paused charging, charging only resumes once the limit has stayed at or
+  above `min_current` for `resume_delay` seconds.
+- If the driver or GX stops, the Alfen falls back to its own *safe current* once the Modbus setpoint
+  expires. Set the safe current (e.g. 6 A) and the setpoint validity time (e.g. 30-60 s, well above
+  `poll_interval`) in the Alfen configuration (ACE Service Installer).
+
 ## Install
 
 1. Root access on the GX (Settings > General > access level Superuser, set a root password, enable SSH).
@@ -81,6 +93,8 @@ an S2 Resource Manager on `/S2/0/Rm` (interface `com.victronenergy.S2`), so the 
 Extra dbus paths for troubleshooting: `/Alfen/Mode3State`, `/Alfen/Setpoint`, `/Alfen/FuseLimit`,
 `/Alfen/AppliedMaxCurrent`, `/Alfen/AutoReason`, `/Alfen/S2Mode`. Read them with
 `dbus -y com.victronenergy.evcharger.alfen_<serial> /Alfen/Setpoint GetValue`.
+When the fuse protection limits the current, `/Alfen/AutoReason` reads `fuse_limit`, `fuse_hold`
+(waiting out `resume_delay`) or `grid_meter_stale`.
 
 ## Tools
 
